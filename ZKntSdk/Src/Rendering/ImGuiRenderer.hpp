@@ -5,8 +5,10 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <directx/d3d12.h>
 #include <dxgi1_5.h>
+#include <mutex>
 #include <vector>
 
 #include <ResourceUploadBatch.h>
@@ -139,6 +141,27 @@ namespace zknt::rendering {
         void DestroyImGuiTexture(ScopedD3DRef<ID3D12Resource>& p_Texture, ImGuiTexture& p_ImGuiTexture);
 
       private:
+        struct GamepadState {
+            float m_LeftX = 0.f;
+            float m_LeftY = 0.f;
+            float m_RightX = 0.f;
+            float m_RightY = 0.f;
+            float m_L2 = 0.f;
+            float m_R2 = 0.f;
+            bool m_Cross = false;
+            bool m_Circle = false;
+            bool m_Square = false;
+            bool m_Triangle = false;
+            bool m_L1 = false;
+            bool m_R1 = false;
+            bool m_L3 = false;
+            bool m_R3 = false;
+            bool m_DpadUp = false;
+            bool m_DpadDown = false;
+            bool m_DpadLeft = false;
+            bool m_DpadRight = false;
+        };
+
         bool SetupRenderer(IDXGISwapChain4* p_SwapChain);
         void TeardownRenderer();
         void Draw();
@@ -167,6 +190,16 @@ namespace zknt::rendering {
         static void AddKeyEvent(ImGuiIO& p_ImGuiIO, ImGuiKey p_Key, bool p_Down, int p_NativeKeycode, int p_NativeScancode = -1);
         void UpdateMouseData(ImGuiIO& p_ImGuiIO);
         void ProcessKeyEventsWorkarounds(ImGuiIO& p_ImGuiIO);
+
+        // DualShock 4 / DualSense / XInput controller support.
+        void SetMenuFocus(bool p_HasFocus);
+        void RegisterGamepadRawInput();
+        bool ProcessRawInput(LPARAM p_Lparam);
+        void PollXInputFallback();
+        void UpdateGamepadInput(ImGuiIO& p_ImGuiIO);
+
+        static constexpr UINT c_MsgToggleMenuFocus = WM_APP + 0x5A;
+        static constexpr UINT c_MsgCloseMenuFocus = WM_APP + 0x5B;
 
         // Maximum number of SRV (Shader Resource View) descriptors that can
         // be allocated in the global CBV/SRV/UAV descriptor heap.
@@ -222,6 +255,31 @@ namespace zknt::rendering {
         int m_MouseTrackedArea = 0; // 0: not tracked, 1: client area, 2: non-client area
         int m_MouseButtonsDown = 0;
         UINT32 m_KeyboardCodePage = CP_ACP;
+
+        // Gamepad & virtual mouse state.
+        std::mutex m_GamepadMutex;
+        GamepadState m_GamepadState{};
+        std::atomic<std::uint64_t> m_LastRawGamepadTick{0};
+        std::uint64_t m_LastMenuToggleTick = 0;
+        bool m_PrevRawMenuCombo = false;
+        bool m_PrevXInputMenuCombo = false;
+
+        HANDLE m_LastRawDevice = nullptr;
+        std::uint16_t m_LastRawVendorId = 0;
+        std::uint16_t m_LastRawProductId = 0;
+        bool m_LoggedGamepadDevice = false;
+
+        std::atomic<bool> m_GamepadCursorActive{false};
+        std::atomic<bool> m_VirtualMouseNeedsSync{false};
+        ImVec2 m_VirtualMousePos{0.f, 0.f};
+        POINT m_LastSetCursorPos{-10000, -10000};
+        bool m_PrevVirtualLeftClick = false;
+        bool m_PrevVirtualRightClick = false;
+        bool m_PrevCircleClose = false;
+        bool m_PrevDpadUp = false;
+        bool m_PrevDpadDown = false;
+        bool m_PrevDpadLeft = false;
+        bool m_PrevDpadRight = false;
 
         TEntityRef<ZCLBlockPlayerCameraInput> m_BlockPlayerCameraInput;
         TEntityRef<ZCLUnblockPlayerCameraInput> m_UnblockPlayerCameraInput;
