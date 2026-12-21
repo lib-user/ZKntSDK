@@ -78,22 +78,26 @@ FreeCam::FreeCam()
     };
 
     m_ControllerControls = {
+        {"L3 + D-Pad Up", "Toggle freecam"},
         {"Right Stick", "Rotate camera"},
         {"Left Stick", "Move camera"},
 
-        {"RB", "Move camera vertically"},
-        {"RT", "Temporary speed boost"},
+        {"R1 / RB", "Move camera vertically"},
+        {"R2 / RT", "Temporary speed boost"},
 
-        {"A + Left Stick", "Roll camera"},
-        {"Y + Left Stick", "Change FOV"},
-        {"B + Left Stick", "Change camera speed"},
+        {"Cross / A + Left Stick", "Roll camera"},
+        {"Triangle / Y + Left Stick", "Change FOV"},
+        {"Circle / B + Left Stick", "Change camera speed"},
 
-        {"Left Stick Press", "Reset roll/FOV/speed"},
+        {"L3 (Left Stick Press)", "Reset roll/FOV/speed"},
 
-        {"LT + Left Stick", "Move camera in world space"},
-        {"LT + Right Stick Vertical", "Move camera vertically in world space"},
+        {"L2 / LT + Left Stick", "Move camera in world space"},
+        {"L2 / LT + Right Stick Vertical", "Move camera vertically in world space"},
 
-        {"LB", "Freeze camera and enable player input"}
+        {"L1 / LB", "Freeze camera and enable player input"},
+        {"D-Pad Right", "Pause/Resume game"},
+        {"D-Pad Down", "Teleport player"},
+        {"D-Pad Left", "Kill humanoid"}
     };
 }
 
@@ -138,10 +142,14 @@ void FreeCam::OnEngineInitialized() {
 
     const char* s_Bindings = "FreeCameraInput={"
                              "ToggleFreeCamera=tap(kb,k);"
+                             "ToggleFreeCameraGamepad=& hold(gc,left_thumb) downedge(gc,dpad_up);"
                              "TogglePauseGame=tap(kb,f8);"
+                             "TogglePauseGameGamepad=downedge(gc,dpad_right);"
                              "ActivatePlayerInput=tap(kb,f3);"
                              "TeleportPlayer=& hold(kb,lctrl) tap(kb,f6);"
-                             "KillHumanoid=tap(kb,f9);};";
+                             "TeleportPlayerGamepad=downedge(gc,dpad_down);"
+                             "KillHumanoid=tap(kb,f9);"
+                             "KillHumanoidGamepad=downedge(gc,dpad_left);};";
 
     ZInputContext* s_InputContext = SDK()->Functions()->GetGlobalInputContext->Call();
 
@@ -268,7 +276,12 @@ void FreeCam::OnDrawUI(zknt::IImGuiRenderer* p_Renderer, bool p_HasFocus) {
 void FreeCam::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     static_cast<void>(p_UpdateEvent);
 
-    if (m_ToggleFreeCamAction.Digital()) {
+    static ZInputAction s_ToggleFreeCamGamepadAction("ToggleFreeCameraGamepad");
+    static ZInputAction s_TogglePauseGameGamepadAction("TogglePauseGameGamepad");
+    static ZInputAction s_TeleportPlayerGamepadAction("TeleportPlayerGamepad");
+    static ZInputAction s_KillHumanoidGamepadAction("KillHumanoidGamepad");
+
+    if (m_ToggleFreeCamAction.Digital() || s_ToggleFreeCamGamepadAction.Digital()) {
         ToggleFreecam();
     }
 
@@ -284,7 +297,7 @@ void FreeCam::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 
     if (m_IsFreeCamActive) {
-        if (m_TogglePauseGameAction.Digital()) {
+        if (m_TogglePauseGameAction.Digital() || (!m_IsPlayerInputEnabled && s_TogglePauseGameGamepadAction.Digital())) {
             m_GamePaused = !m_GamePaused;
             SetSettingBool("general", "toggle_pause", m_GamePaused);
             SDK()->Globals()->GameTimeManager->m_bPaused = m_GamePaused;
@@ -295,11 +308,11 @@ void FreeCam::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
             SetFreeCamFrozen(m_IsPlayerInputEnabled);
         }
 
-        if (m_TeleportPlayerAction.Digital()) {
+        if (m_TeleportPlayerAction.Digital() || (!m_IsPlayerInputEnabled && s_TeleportPlayerGamepadAction.Digital())) {
             TeleportPlayer();
         }
 
-        if (m_KillHumanoidAction.Digital()) {
+        if (m_KillHumanoidAction.Digital() || (!m_IsPlayerInputEnabled && s_KillHumanoidGamepadAction.Digital())) {
             KillHumanoid();
         }
     }
