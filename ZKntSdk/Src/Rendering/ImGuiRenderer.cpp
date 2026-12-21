@@ -4,6 +4,9 @@
 #include "Logging.hpp"
 #include "Fonts.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 #include <directx/d3d12.h>
 #include <imgui_impl_dx12.h>
 #include <windowsx.h>
@@ -18,6 +21,49 @@
 #include <Glacier/ZValue.hpp>
 
 namespace zknt::rendering {
+    namespace {
+        struct XInputGamepad {
+            WORD wButtons;
+            BYTE bLeftTrigger;
+            BYTE bRightTrigger;
+            SHORT sThumbLX;
+            SHORT sThumbLY;
+            SHORT sThumbRX;
+            SHORT sThumbRY;
+        };
+
+        struct XInputState {
+            DWORD dwPacketNumber;
+            XInputGamepad Gamepad;
+        };
+
+        using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XInputState*);
+
+        XInputGetStateFn GetXInputGetState() {
+            static XInputGetStateFn s_Fn = []() -> XInputGetStateFn {
+                HMODULE s_Mod = LoadLibraryA("xinput1_4.dll");
+                if (!s_Mod) {
+                    s_Mod = LoadLibraryA("xinput9_1_0.dll");
+                }
+                if (!s_Mod) {
+                    s_Mod = LoadLibraryA("xinput1_3.dll");
+                }
+                return s_Mod ? reinterpret_cast<XInputGetStateFn>(GetProcAddress(s_Mod, "XInputGetState")) : nullptr;
+            }();
+            return s_Fn;
+        }
+
+        float ApplyStickCurve(float p_Val, float p_Deadzone) {
+            const float s_Abs = std::fabs(p_Val);
+            if (s_Abs <= p_Deadzone) {
+                return 0.f;
+            }
+            const float s_Norm = std::clamp((s_Abs - p_Deadzone) / (1.f - p_Deadzone), 0.f, 1.f);
+            const float s_Curved = std::pow(s_Norm, 1.55f);
+            return (p_Val < 0.f) ? -s_Curved : s_Curved;
+        }
+    }
+
     ImGuiRenderer::ImGuiRenderer() {
         QueryPerformanceFrequency(reinterpret_cast<LARGE_INTEGER*>(&m_TicksPerSecond));
         QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&m_Time));
@@ -232,6 +278,8 @@ namespace zknt::rendering {
             return;
         }
 
+        PollXInputFallback();
+
         if (!m_IsImGuiVisible.load(std::memory_order_acquire)) {
             return;
         }
@@ -328,15 +376,15 @@ namespace zknt::rendering {
         m_UnblockPlayerCameraInput =
             TEntityRef<ZCLUnblockPlayerCameraInput>::SpawnEntity(ResId<"[modules:/zclunblockplayercamerainput.class].entitytype">);
 
-        if (!m_BlockPlayerCameraInput) {
+        if (!m_UnblockPlayerCameraInput) {
             Logger::Error("[ImGuiRenderer] Failed to create unblock player camera input entity.");
             return false;
         }
 
         m_GetLocalPlayer = TEntityRef<ZCLGetLocalPlayerID>::SpawnEntity(ResId<"[modules:/zclgetlocalplayerid.class].entitytype">);
 
-        if (!m_BlockPlayerCameraInput) {
-            Logger::Error("[ImGuiRenderer] Failed to create zget local player id entity.");
+        if (!m_GetLocalPlayer) {
+            Logger::Error("[ImGuiRenderer] Failed to create get local player id entity.");
             return false;
         }
 
@@ -535,6 +583,8 @@ namespace zknt::rendering {
 
         ImGui::GetMainViewport()->PlatformHandleRaw = m_Hwnd;
 
+        RegisterGamepadRawInput();
+
         m_RendererSetup = true;
 
         Logger::Info("[ImGuiRenderer] Renderer ready (hwnd={}).", static_cast<void*>(m_Hwnd));
@@ -631,6 +681,7 @@ namespace zknt::rendering {
         m_Time = s_Now;
 
         UpdateMouseData(s_Io);
+        UpdateGamepadInput(s_Io);
         ProcessKeyEventsWorkarounds(s_Io);
 
         ImGui::NewFrame();
@@ -673,7 +724,12 @@ namespace zknt::rendering {
                     ModSDK::GetInstance()->SetHasShownUIToggleWarning();
                     m_IsImGuiVisible.store(false, std::memory_order_release);
                     m_ShowingUIToggleWarning = false;
-                    m_ImGuiHasFocus.store(false, std::memory_order_release);
+                    if (m_Hwnd) {
+                        ::PostMessageW(m_Hwnd, c_MsgCloseMenuFocus, 0, 0);
+                    }
+                    else {
+                        m_ImGuiHasFocus.store(false, std::memory_order_release);
+                    }
                 }
 
                 ImGui::EndDisabled();
@@ -1164,9 +1220,435 @@ namespace zknt::rendering {
         }
     }
 
+    void ImGuiRenderer::SetMenuFocus(bool p_HasFocus) {
+        const bool s_PrevFocus = m_ImGuiHasFocus.exchange(p_HasFocus, std::memory_order_acq_rel);
+        if (s_PrevFocus == p_HasFocus) {
+            return;
+        }
+
+        if (p_HasFocus) {
+            m_IsImGuiVisible.store(true, std::memory_order_release);
+            m_VirtualMouseNeedsSync.store(true, std::memory_order_release);
+        }
+        else {
+            m_GamepadCursorActive.store(false, std::memory_order_release);
+        }
+
+        if (SpawnEntities()) {
+            if (p_HasFocus) {
+                m_BlockPlayerCameraInput.m_entityRef.SignalInputPin("Do");
+            }
+            else {
+                m_UnblockPlayerCameraInput.m_entityRef.SignalInputPin("Do");
+            }
+        }
+
+        if (SDK()->Globals() && SDK()->Globals()->ComponentManager && *SDK()->Globals()->ComponentManager
+            && (*SDK()->Globals()->ComponentManager)->m_pApplication) {
+            (*SDK()->Globals()->ComponentManager)->m_pApplication->SetOption("DisableHardwareInput", p_HasFocus ? "1" : "0");
+        }
+
+        // Re-ensure Raw Input gamepad delivery stays active even if the game toggles input options.
+        RegisterGamepadRawInput();
+    }
+
+    void ImGuiRenderer::RegisterGamepadRawInput() {
+        if (!m_Hwnd) {
+            return;
+        }
+
+        RAWINPUTDEVICE s_Devices[2]{};
+        s_Devices[0].usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+        s_Devices[0].usUsage = 0x05;     // HID_USAGE_GENERIC_GAMEPAD
+        s_Devices[0].dwFlags = RIDEV_INPUTSINK;
+        s_Devices[0].hwndTarget = m_Hwnd;
+
+        s_Devices[1].usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+        s_Devices[1].usUsage = 0x04;     // HID_USAGE_GENERIC_JOYSTICK
+        s_Devices[1].dwFlags = RIDEV_INPUTSINK;
+        s_Devices[1].hwndTarget = m_Hwnd;
+
+        ::RegisterRawInputDevices(s_Devices, 2, sizeof(RAWINPUTDEVICE));
+    }
+
+    bool ImGuiRenderer::ProcessRawInput(LPARAM p_Lparam) {
+        UINT s_Size = 0;
+        if (::GetRawInputData(reinterpret_cast<HRAWINPUT>(p_Lparam), RID_INPUT, nullptr, &s_Size, sizeof(RAWINPUTHEADER)) != 0 || s_Size == 0) {
+            return false;
+        }
+
+        std::array<std::uint8_t, 512> s_StackBuf{};
+        std::vector<std::uint8_t> s_HeapBuf;
+        std::uint8_t* s_Data = s_StackBuf.data();
+        if (s_Size > s_StackBuf.size()) {
+            s_HeapBuf.resize(s_Size);
+            s_Data = s_HeapBuf.data();
+        }
+
+        if (::GetRawInputData(reinterpret_cast<HRAWINPUT>(p_Lparam), RID_INPUT, s_Data, &s_Size, sizeof(RAWINPUTHEADER)) != s_Size) {
+            return false;
+        }
+
+        const auto* s_Raw = reinterpret_cast<const RAWINPUT*>(s_Data);
+        if (s_Raw->header.dwType != RIM_TYPEHID || s_Raw->data.hid.dwCount == 0 || s_Raw->data.hid.dwSizeHid < 10) {
+            return false;
+        }
+
+        if (s_Raw->header.hDevice != m_LastRawDevice) {
+            RID_DEVICE_INFO s_DevInfo{};
+            s_DevInfo.cbSize = sizeof(s_DevInfo);
+            UINT s_DevInfoSize = sizeof(s_DevInfo);
+            if (::GetRawInputDeviceInfoA(s_Raw->header.hDevice, RIDI_DEVICEINFO, &s_DevInfo, &s_DevInfoSize) != static_cast<UINT>(-1)
+                && s_DevInfo.dwType == RIM_TYPEHID) {
+                m_LastRawDevice = s_Raw->header.hDevice;
+                m_LastRawVendorId = static_cast<std::uint16_t>(s_DevInfo.hid.dwVendorId);
+                m_LastRawProductId = static_cast<std::uint16_t>(s_DevInfo.hid.dwProductId);
+                m_LoggedGamepadDevice = false;
+            }
+            else {
+                return false;
+            }
+        }
+
+        // Sony DualShock 4 (0x05C4, 0x09CC, 0x0BA0) & DualSense (0x0CE6, 0x0DF2).
+        if (m_LastRawVendorId != 0x054C) {
+            return false;
+        }
+
+        const std::uint32_t s_ReportLen = s_Raw->data.hid.dwSizeHid;
+        const std::uint8_t* s_Report = s_Raw->data.hid.bRawData + (s_Raw->data.hid.dwCount - 1) * s_ReportLen;
+        const std::uint8_t s_ReportId = s_Report[0];
+        const bool s_IsDualSense = (m_LastRawProductId == 0x0CE6 || m_LastRawProductId == 0x0DF2);
+
+        if (!m_LoggedGamepadDevice) {
+            m_LoggedGamepadDevice = true;
+            Logger::Info(
+                "[ImGuiRenderer] Sony controller detected (VID={:#06x}, PID={:#06x}, reportId={:#04x}, len={}).",
+                m_LastRawVendorId, m_LastRawProductId, s_ReportId, s_ReportLen
+            );
+        }
+
+        std::uint8_t s_RawLx = 128;
+        std::uint8_t s_RawLy = 128;
+        std::uint8_t s_RawRx = 128;
+        std::uint8_t s_RawRy = 128;
+        std::uint8_t s_RawL2 = 0;
+        std::uint8_t s_RawR2 = 0;
+        std::uint8_t s_Btn0 = 0x08;
+        std::uint8_t s_Btn1 = 0;
+
+        if (s_IsDualSense && s_ReportId == 0x01 && s_ReportLen >= 11) {
+            // DualSense USB (64 bytes).
+            s_RawLx = s_Report[1];
+            s_RawLy = s_Report[2];
+            s_RawRx = s_Report[3];
+            s_RawRy = s_Report[4];
+            s_RawL2 = s_Report[5];
+            s_RawR2 = s_Report[6];
+            s_Btn0 = s_Report[8];
+            s_Btn1 = s_Report[9];
+        }
+        else if (s_IsDualSense && s_ReportId == 0x31 && s_ReportLen >= 12) {
+            // DualSense Bluetooth extended (78 bytes).
+            s_RawLx = s_Report[2];
+            s_RawLy = s_Report[3];
+            s_RawRx = s_Report[4];
+            s_RawRy = s_Report[5];
+            s_RawL2 = s_Report[6];
+            s_RawR2 = s_Report[7];
+            s_Btn0 = s_Report[9];
+            s_Btn1 = s_Report[10];
+        }
+        else if (s_ReportId == 0x01 && s_ReportLen >= 10) {
+            // DualShock 4 USB (64 bytes) or Bluetooth basic (10 bytes).
+            s_RawLx = s_Report[1];
+            s_RawLy = s_Report[2];
+            s_RawRx = s_Report[3];
+            s_RawRy = s_Report[4];
+            s_Btn0 = s_Report[5];
+            s_Btn1 = s_Report[6];
+            s_RawL2 = s_Report[8];
+            s_RawR2 = s_Report[9];
+        }
+        else if (s_ReportId == 0x11 && s_ReportLen >= 12) {
+            // DualShock 4 Bluetooth extended (78 bytes).
+            s_RawLx = s_Report[3];
+            s_RawLy = s_Report[4];
+            s_RawRx = s_Report[5];
+            s_RawRy = s_Report[6];
+            s_Btn0 = s_Report[7];
+            s_Btn1 = s_Report[8];
+            s_RawL2 = s_Report[10];
+            s_RawR2 = s_Report[11];
+        }
+        else {
+            return false;
+        }
+
+        GamepadState s_State{};
+        s_State.m_LeftX = (static_cast<float>(s_RawLx) - 127.5f) / 127.5f;
+        s_State.m_LeftY = (static_cast<float>(s_RawLy) - 127.5f) / 127.5f;
+        s_State.m_RightX = (static_cast<float>(s_RawRx) - 127.5f) / 127.5f;
+        s_State.m_RightY = (static_cast<float>(s_RawRy) - 127.5f) / 127.5f;
+        s_State.m_L2 = static_cast<float>(s_RawL2) / 255.f;
+        s_State.m_R2 = static_cast<float>(s_RawR2) / 255.f;
+
+        const std::uint8_t s_Hat = s_Btn0 & 0x0F;
+        s_State.m_DpadUp = (s_Hat == 0 || s_Hat == 1 || s_Hat == 7);
+        s_State.m_DpadRight = (s_Hat == 1 || s_Hat == 2 || s_Hat == 3);
+        s_State.m_DpadDown = (s_Hat == 3 || s_Hat == 4 || s_Hat == 5);
+        s_State.m_DpadLeft = (s_Hat == 5 || s_Hat == 6 || s_Hat == 7);
+
+        s_State.m_Square = (s_Btn0 & 0x10) != 0;
+        s_State.m_Cross = (s_Btn0 & 0x20) != 0;
+        s_State.m_Circle = (s_Btn0 & 0x40) != 0;
+        s_State.m_Triangle = (s_Btn0 & 0x80) != 0;
+
+        s_State.m_L1 = (s_Btn1 & 0x01) != 0;
+        s_State.m_R1 = (s_Btn1 & 0x02) != 0;
+        s_State.m_L3 = (s_Btn1 & 0x40) != 0;
+        s_State.m_R3 = (s_Btn1 & 0x80) != 0;
+
+        const std::uint64_t s_NowTick = ::GetTickCount64();
+        m_LastRawGamepadTick.store(s_NowTick, std::memory_order_release);
+
+        {
+            std::lock_guard s_Lock(m_GamepadMutex);
+            m_GamepadState = s_State;
+        }
+
+        // L3 + R3 toggles the SDK menu from anywhere (safe on main window thread).
+        const bool s_MenuCombo = s_State.m_L3 && s_State.m_R3;
+        if (s_MenuCombo && !m_PrevRawMenuCombo && (s_NowTick - m_LastMenuToggleTick) > 250) {
+            m_LastMenuToggleTick = s_NowTick;
+            SetMenuFocus(!m_ImGuiHasFocus.load(std::memory_order_relaxed));
+        }
+        m_PrevRawMenuCombo = s_MenuCombo;
+
+        return true;
+    }
+
+    void ImGuiRenderer::PollXInputFallback() {
+        const std::uint64_t s_NowTick = ::GetTickCount64();
+        // If native Sony Raw Input HID is active, don't override it with XInput.
+        if ((s_NowTick - m_LastRawGamepadTick.load(std::memory_order_acquire)) < 1500) {
+            return;
+        }
+
+        const auto s_XInputGetState = GetXInputGetState();
+        if (!s_XInputGetState) {
+            return;
+        }
+
+        XInputState s_XState{};
+        bool s_Connected = false;
+        for (DWORD i = 0; i < 4; ++i) {
+            if (s_XInputGetState(i, &s_XState) == ERROR_SUCCESS) {
+                s_Connected = true;
+                break;
+            }
+        }
+
+        if (!s_Connected) {
+            m_PrevXInputMenuCombo = false;
+            return;
+        }
+
+        GamepadState s_State{};
+        s_State.m_LeftX = std::clamp(static_cast<float>(s_XState.Gamepad.sThumbLX) / 32767.f, -1.f, 1.f);
+        s_State.m_LeftY = std::clamp(-static_cast<float>(s_XState.Gamepad.sThumbLY) / 32767.f, -1.f, 1.f);
+        s_State.m_RightX = std::clamp(static_cast<float>(s_XState.Gamepad.sThumbRX) / 32767.f, -1.f, 1.f);
+        s_State.m_RightY = std::clamp(-static_cast<float>(s_XState.Gamepad.sThumbRY) / 32767.f, -1.f, 1.f);
+        s_State.m_L2 = static_cast<float>(s_XState.Gamepad.bLeftTrigger) / 255.f;
+        s_State.m_R2 = static_cast<float>(s_XState.Gamepad.bRightTrigger) / 255.f;
+
+        const WORD s_Buttons = s_XState.Gamepad.wButtons;
+        s_State.m_DpadUp = (s_Buttons & 0x0001) != 0;
+        s_State.m_DpadDown = (s_Buttons & 0x0002) != 0;
+        s_State.m_DpadLeft = (s_Buttons & 0x0004) != 0;
+        s_State.m_DpadRight = (s_Buttons & 0x0008) != 0;
+        s_State.m_L3 = (s_Buttons & 0x0040) != 0;
+        s_State.m_R3 = (s_Buttons & 0x0080) != 0;
+        s_State.m_L1 = (s_Buttons & 0x0100) != 0;
+        s_State.m_R1 = (s_Buttons & 0x0200) != 0;
+        s_State.m_Cross = (s_Buttons & 0x1000) != 0;    // A
+        s_State.m_Circle = (s_Buttons & 0x2000) != 0;   // B
+        s_State.m_Square = (s_Buttons & 0x4000) != 0;   // X
+        s_State.m_Triangle = (s_Buttons & 0x8000) != 0; // Y
+
+        {
+            std::lock_guard s_Lock(m_GamepadMutex);
+            m_GamepadState = s_State;
+        }
+
+        const bool s_MenuCombo = s_State.m_L3 && s_State.m_R3;
+        if (s_MenuCombo && !m_PrevXInputMenuCombo && m_Hwnd) {
+            ::PostMessageW(m_Hwnd, c_MsgToggleMenuFocus, 0, 0);
+        }
+        m_PrevXInputMenuCombo = s_MenuCombo;
+    }
+
+    void ImGuiRenderer::UpdateGamepadInput(ImGuiIO& p_Io) {
+        GamepadState s_State{};
+        {
+            std::lock_guard s_Lock(m_GamepadMutex);
+            s_State = m_GamepadState;
+        }
+
+        const bool s_HasFocus = m_ImGuiHasFocus.load(std::memory_order_acquire);
+
+        if (!s_HasFocus) {
+            if (m_PrevVirtualLeftClick) {
+                p_Io.AddMouseButtonEvent(0, false);
+                m_PrevVirtualLeftClick = false;
+            }
+            if (m_PrevVirtualRightClick) {
+                p_Io.AddMouseButtonEvent(1, false);
+                m_PrevVirtualRightClick = false;
+            }
+            if (m_PrevDpadUp) {
+                p_Io.AddKeyEvent(ImGuiKey_UpArrow, false);
+                m_PrevDpadUp = false;
+            }
+            if (m_PrevDpadDown) {
+                p_Io.AddKeyEvent(ImGuiKey_DownArrow, false);
+                m_PrevDpadDown = false;
+            }
+            if (m_PrevDpadLeft) {
+                p_Io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+                m_PrevDpadLeft = false;
+            }
+            if (m_PrevDpadRight) {
+                p_Io.AddKeyEvent(ImGuiKey_RightArrow, false);
+                m_PrevDpadRight = false;
+            }
+            p_Io.MouseDrawCursor = false;
+            m_PrevCircleClose = s_State.m_Circle;
+            return;
+        }
+
+        const float s_Dt = std::clamp(p_Io.DeltaTime, 0.f, 0.1f);
+        const float s_MaxX = p_Io.DisplaySize.x > 1.f ? (p_Io.DisplaySize.x - 1.f) : 1.f;
+        const float s_MaxY = p_Io.DisplaySize.y > 1.f ? (p_Io.DisplaySize.y - 1.f) : 1.f;
+
+        if (m_VirtualMouseNeedsSync.exchange(false, std::memory_order_acq_rel)) {
+            POINT s_Pos{};
+            if (m_Hwnd && ::GetCursorPos(&s_Pos) && ::ScreenToClient(m_Hwnd, &s_Pos) && s_Pos.x >= 0 && s_Pos.y >= 0
+                && static_cast<float>(s_Pos.x) <= s_MaxX && static_cast<float>(s_Pos.y) <= s_MaxY) {
+                m_VirtualMousePos = ImVec2(static_cast<float>(s_Pos.x), static_cast<float>(s_Pos.y));
+            }
+            else {
+                m_VirtualMousePos = ImVec2(p_Io.DisplaySize.x * 0.5f, p_Io.DisplaySize.y * 0.5f);
+            }
+
+            // Show the ImGui virtual cursor right away if the controller was used recently.
+            if ((::GetTickCount64() - m_LastRawGamepadTick.load(std::memory_order_acquire)) < 15000) {
+                m_GamepadCursorActive.store(true, std::memory_order_relaxed);
+            }
+        }
+
+        const float s_Lx = ApplyStickCurve(s_State.m_LeftX, 0.14f);
+        const float s_Ly = ApplyStickCurve(s_State.m_LeftY, 0.14f);
+        const float s_Rx = ApplyStickCurve(s_State.m_RightX, 0.18f);
+        const float s_Ry = ApplyStickCurve(s_State.m_RightY, 0.18f);
+
+        const float s_Scale = p_Io.DisplaySize.y > 0.f ? (p_Io.DisplaySize.y / 1080.f) : 1.f;
+        float s_Speed = 900.f * s_Scale;
+        if (s_State.m_L2 > 0.3f) {
+            s_Speed *= 0.35f; // L2: precision slow cursor
+        }
+        else if (s_State.m_R2 > 0.3f) {
+            s_Speed *= 1.8f; // R2: fast cursor
+        }
+
+        if (s_Lx != 0.f || s_Ly != 0.f) {
+            m_GamepadCursorActive.store(true, std::memory_order_relaxed);
+            m_VirtualMousePos.x = std::clamp(m_VirtualMousePos.x + s_Lx * s_Speed * s_Dt, 0.f, s_MaxX);
+            m_VirtualMousePos.y = std::clamp(m_VirtualMousePos.y + s_Ly * s_Speed * s_Dt, 0.f, s_MaxY);
+
+            POINT s_ClientPt = {static_cast<LONG>(m_VirtualMousePos.x), static_cast<LONG>(m_VirtualMousePos.y)};
+            POINT s_ScreenPt = s_ClientPt;
+            if (m_Hwnd && ::ClientToScreen(m_Hwnd, &s_ScreenPt)) {
+                m_LastSetCursorPos = s_ClientPt;
+                ::SetCursorPos(s_ScreenPt.x, s_ScreenPt.y);
+            }
+        }
+
+        if (m_GamepadCursorActive.load(std::memory_order_relaxed)) {
+            p_Io.MouseDrawCursor = true;
+            p_Io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+            p_Io.AddMousePosEvent(m_VirtualMousePos.x, m_VirtualMousePos.y);
+        }
+        else {
+            p_Io.MouseDrawCursor = false;
+        }
+
+        // Cross (X) -> Left Mouse Button
+        if (s_State.m_Cross != m_PrevVirtualLeftClick) {
+            m_PrevVirtualLeftClick = s_State.m_Cross;
+            if (s_State.m_Cross) {
+                m_GamepadCursorActive.store(true, std::memory_order_relaxed);
+            }
+            p_Io.AddMouseButtonEvent(0, s_State.m_Cross);
+        }
+
+        // Square -> Right Mouse Button
+        if (s_State.m_Square != m_PrevVirtualRightClick) {
+            m_PrevVirtualRightClick = s_State.m_Square;
+            p_Io.AddMouseButtonEvent(1, s_State.m_Square);
+        }
+
+        // Right Stick -> Smooth Mouse Wheel Scroll
+        if (s_Ry != 0.f || s_Rx != 0.f) {
+            p_Io.AddMouseWheelEvent(-s_Rx * 8.f * s_Dt, -s_Ry * 14.f * s_Dt);
+        }
+
+        // D-Pad -> Arrow keys (helpful for dropdowns/lists)
+        if (s_State.m_DpadUp != m_PrevDpadUp) {
+            m_PrevDpadUp = s_State.m_DpadUp;
+            p_Io.AddKeyEvent(ImGuiKey_UpArrow, s_State.m_DpadUp);
+        }
+        if (s_State.m_DpadDown != m_PrevDpadDown) {
+            m_PrevDpadDown = s_State.m_DpadDown;
+            p_Io.AddKeyEvent(ImGuiKey_DownArrow, s_State.m_DpadDown);
+        }
+        if (s_State.m_DpadLeft != m_PrevDpadLeft) {
+            m_PrevDpadLeft = s_State.m_DpadLeft;
+            p_Io.AddKeyEvent(ImGuiKey_LeftArrow, s_State.m_DpadLeft);
+        }
+        if (s_State.m_DpadRight != m_PrevDpadRight) {
+            m_PrevDpadRight = s_State.m_DpadRight;
+            p_Io.AddKeyEvent(ImGuiKey_RightArrow, s_State.m_DpadRight);
+        }
+
+        // Circle -> Close SDK menu (unless typing in an input box)
+        if (s_State.m_Circle && !m_PrevCircleClose && !p_Io.WantTextInput && m_Hwnd) {
+            ::PostMessageW(m_Hwnd, c_MsgCloseMenuFocus, 0, 0);
+        }
+        m_PrevCircleClose = s_State.m_Circle;
+    }
+
     ImGuiRenderer::WndProcResult ImGuiRenderer::OnWndProc(HWND p_Hwnd, UINT p_Msg, WPARAM p_Wparam, LPARAM p_Lparam) {
         if (ImGui::GetCurrentContext() == nullptr) {
             return {false, 0};
+        }
+
+        if (p_Msg == c_MsgToggleMenuFocus) {
+            const std::uint64_t s_NowTick = ::GetTickCount64();
+            if ((s_NowTick - m_LastMenuToggleTick) > 250) {
+                m_LastMenuToggleTick = s_NowTick;
+                SetMenuFocus(!m_ImGuiHasFocus.load(std::memory_order_relaxed));
+            }
+            return {true, 0};
+        }
+
+        if (p_Msg == c_MsgCloseMenuFocus) {
+            SetMenuFocus(false);
+            return {true, 0};
+        }
+
+        if (p_Msg == WM_INPUT) {
+            ProcessRawInput(p_Lparam);
         }
 
         // Layout-independent tilde toggle: compare the hardware scancode
@@ -1174,41 +1656,30 @@ namespace zknt::rendering {
         const uint8_t s_ScanCode = static_cast<uint8_t>(p_Lparam >> 16);
 
         if (s_ScanCode == ModSDK::GetInstance()->GetConsoleScanCode() && (p_Msg == WM_KEYDOWN || p_Msg == WM_SYSKEYDOWN)) {
-            const bool s_NewFocus = !m_ImGuiHasFocus.load(std::memory_order_relaxed);
-            m_ImGuiHasFocus.store(s_NewFocus, std::memory_order_release);
-
-            if (s_NewFocus) {
-                m_IsImGuiVisible.store(true, std::memory_order_release);
-            }
-
-            if (SpawnEntities()) {
-                if (s_NewFocus) {
-                    m_BlockPlayerCameraInput.m_entityRef.SignalInputPin("Do");
-                }
-                else {
-                    m_UnblockPlayerCameraInput.m_entityRef.SignalInputPin("Do");
-                }
-            }
+            SetMenuFocus(!m_ImGuiHasFocus.load(std::memory_order_relaxed));
         }
 
         if (s_ScanCode == ModSDK::GetInstance()->GetUIToggleScanCode() && (p_Msg == WM_KEYDOWN || p_Msg == WM_SYSKEYDOWN)) {
             if (!ModSDK::GetInstance()->HasShownUIToggleWarning()) {
                 m_UIToggleWarningRequested.store(true, std::memory_order_release);
-                m_ImGuiHasFocus.store(true, std::memory_order_release);
+                SetMenuFocus(true);
             }
             else {
                 const bool s_NewVisible = !m_IsImGuiVisible.load(std::memory_order_relaxed);
                 m_IsImGuiVisible.store(s_NewVisible, std::memory_order_release);
 
                 if (!s_NewVisible) {
-                    m_ImGuiHasFocus.store(false, std::memory_order_release);
+                    SetMenuFocus(false);
                 }
             }
         }
 
         const bool s_HasFocus = m_ImGuiHasFocus.load(std::memory_order_acquire);
 
-        (*SDK()->Globals()->ComponentManager)->m_pApplication->SetOption("DisableHardwareInput", s_HasFocus ? "1" : "0");
+        if (SDK()->Globals() && SDK()->Globals()->ComponentManager && *SDK()->Globals()->ComponentManager
+            && (*SDK()->Globals()->ComponentManager)->m_pApplication) {
+            (*SDK()->Globals()->ComponentManager)->m_pApplication->SetOption("DisableHardwareInput", s_HasFocus ? "1" : "0");
+        }
 
         if (!s_HasFocus) {
             return {false, 0};
@@ -1247,6 +1718,11 @@ namespace zknt::rendering {
 
             if (p_Msg == WM_NCMOUSEMOVE && ::ScreenToClient(p_Hwnd, &s_Pos) == FALSE) {
                 break;
+            }
+
+            if (std::abs(s_Pos.x - m_LastSetCursorPos.x) > 3 || std::abs(s_Pos.y - m_LastSetCursorPos.y) > 3) {
+                m_VirtualMousePos = ImVec2(static_cast<float>(s_Pos.x), static_cast<float>(s_Pos.y));
+                m_GamepadCursorActive.store(false, std::memory_order_relaxed);
             }
 
             s_Io.AddMouseSourceEvent(s_MouseSource);
