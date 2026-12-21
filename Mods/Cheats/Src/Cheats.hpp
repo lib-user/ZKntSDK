@@ -139,6 +139,10 @@ class Cheats : public zknt::IPluginInterface {
     ZInputAction m_LeftAction;
     ZInputAction m_RightAction;
     ZInputAction m_FastAction;
+    ZInputAction m_ToggleNoclipGamepadAction;
+    ZInputAction m_NoclipMoveXAction;
+    ZInputAction m_NoclipMoveYAction;
+    ZInputAction m_NoclipFastGamepadAction;
 
     ZKntLoadoutCollectionEntity* m_KntLoadoutCollectionEntity = nullptr;
     std::vector<std::string> m_OutfitCategories;
