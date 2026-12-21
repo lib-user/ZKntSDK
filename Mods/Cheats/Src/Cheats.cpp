@@ -1,5 +1,7 @@
 #include "Cheats.hpp"
 
+#include <cmath>
+
 #include <IconsMaterialDesign.h>
 
 #include <Glacier/ZPlayer.hpp>
@@ -17,7 +19,11 @@ Cheats::Cheats()
     , m_BackwardAction("Backward")
     , m_LeftAction("Left")
     , m_RightAction("Right")
-    , m_FastAction("Fast") {}
+    , m_FastAction("Fast")
+    , m_ToggleNoclipGamepadAction("ToggleNoclipGamepad")
+    , m_NoclipMoveXAction("NoclipMoveX")
+    , m_NoclipMoveYAction("NoclipMoveY")
+    , m_NoclipFastGamepadAction("NoclipFastGamepad") {}
 
 Cheats::~Cheats() {
     if (m_FrameUpdateRegistered) {
@@ -88,11 +94,15 @@ void Cheats::OnEngineInitialized() {
 
     const char* s_Bindings = "NoclipInput={"
                              "ToggleNoclip=& hold(kb,lctrl) tap(kb,n);"
+                             "ToggleNoclipGamepad=& hold(gc,left_thumb) downedge(gc,dpad_down);"
                              "Forward=hold(kb,w);"
                              "Backward=hold(kb,s);"
                              "Left=hold(kb,a);"
                              "Right=hold(kb,d);"
-                             "Fast=hold(kb,lshift) | hold(kb,rshift);};";
+                             "Fast=hold(kb,lshift) | hold(kb,rshift);"
+                             "NoclipMoveX=ana(gc,leftx);"
+                             "NoclipMoveY=ana(gc,lefty);"
+                             "NoclipFastGamepad=| hold(gc,right_bumper) hold(gc,right1);};";
 
     ZInputContext* s_InputContext = SDK()->Functions()->GetGlobalInputContext->Call();
 
@@ -152,7 +162,7 @@ void Cheats::OnDrawUI(zknt::IImGuiRenderer* p_Renderer, bool p_HasFocus) {
 }
 
 void Cheats::DrawGeneralTab() {
-    ImGui::Checkbox("Noclip (Ctrl+N)", &m_NoclipEnabled);
+    ImGui::Checkbox("Noclip (Ctrl+N / L3+D-Pad Down)", &m_NoclipEnabled);
 
     // Collision is forced off while noclip is active.
     ImGui::BeginDisabled(m_NoclipEnabled);
@@ -425,7 +435,7 @@ void Cheats::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         return;
     }
 
-    if (m_ToggleNoclipAction.Digital()) {
+    if (m_ToggleNoclipAction.Digital() || m_ToggleNoclipGamepadAction.Digital()) {
         m_NoclipEnabled = !m_NoclipEnabled;
     }
 
@@ -497,24 +507,37 @@ void Cheats::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     // Meters per second.
     float s_MoveSpeed = 5.f;
 
-    if (m_FastAction.Digital()) {
+    if (m_FastAction.Digital() || m_NoclipFastGamepadAction.Digital()) {
         s_MoveSpeed = 20.f;
     }
 
+    const float s_Dt = p_UpdateEvent.m_GameTimeDelta.ToSeconds();
+
     if (m_ForwardAction.Digital()) {
-        m_PlayerPosition.Trans += s_CameraTrans.Up * -s_MoveSpeed * p_UpdateEvent.m_GameTimeDelta.ToSeconds();
+        m_PlayerPosition.Trans += s_CameraTrans.Up * -s_MoveSpeed * s_Dt;
     }
 
     if (m_BackwardAction.Digital()) {
-        m_PlayerPosition.Trans += s_CameraTrans.Up * s_MoveSpeed * p_UpdateEvent.m_GameTimeDelta.ToSeconds();
+        m_PlayerPosition.Trans += s_CameraTrans.Up * s_MoveSpeed * s_Dt;
     }
 
     if (m_LeftAction.Digital()) {
-        m_PlayerPosition.Trans += s_CameraTrans.Right * -s_MoveSpeed * p_UpdateEvent.m_GameTimeDelta.ToSeconds();
+        m_PlayerPosition.Trans += s_CameraTrans.Right * -s_MoveSpeed * s_Dt;
     }
 
     if (m_RightAction.Digital()) {
-        m_PlayerPosition.Trans += s_CameraTrans.Right * s_MoveSpeed * p_UpdateEvent.m_GameTimeDelta.ToSeconds();
+        m_PlayerPosition.Trans += s_CameraTrans.Right * s_MoveSpeed * s_Dt;
+    }
+
+    const float s_StickX = m_NoclipMoveXAction.Analog();
+    const float s_StickY = m_NoclipMoveYAction.Analog();
+
+    if (std::fabs(s_StickY) > 0.15f) {
+        m_PlayerPosition.Trans += s_CameraTrans.Up * (-s_StickY * s_MoveSpeed * s_Dt);
+    }
+
+    if (std::fabs(s_StickX) > 0.15f) {
+        m_PlayerPosition.Trans += s_CameraTrans.Right * (s_StickX * s_MoveSpeed * s_Dt);
     }
 
     m_TeleportTarget->SetObjectToWorldMatrixFromEditor(m_PlayerPosition);
